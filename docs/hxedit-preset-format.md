@@ -137,7 +137,7 @@ set every one of them; no `.hlx` and no HX Edit in the way.
 
 Not captured yet: saving to a *different* slot (save-as), deleting a preset, snapshots, IR/amp blocks in a blob.
 
-### Live requests (capture 2026-12-10, HX Edit 3.82)
+### Live requests (captures 2026-12-10 and 2026-12-12, HX Edit 3.82)
 
 All type 6, answered on the live connection; `98` is a place (path A 1..9, B 12..20, split 11, merge 21). The unit
 echoes each change as a notification (kind in brackets). Read by HX Edit on connect: op 24 {118: id} → {118, 119}
@@ -157,13 +157,18 @@ echoes each change as a notification (kind in brackets). Read by HX Edit on conn
 | preset tempo | op 25 {118: 16, 119: BPM float} | kind 22 {68: 9, 106: {118: 16, 119}}; op 24 {118: 16} reads it |
 | footswitch assign / clear | op 56 {98, 102: switch} / op 57 {98, 102: switch} | kind 33 {98, 70}, kind 31; op 33 {102} reads a switch's assignments |
 | controller assign / clear | op 37 {98, 29: True, 26: 0, 28: knob, 74, 71: source, 129: False}; 74: 0, 71: 0 clears | {0: knob, 1: source, 2: min, 3: max, 5: place, 6: {…}} as in the blob's section 4; op 36 {98, 29, 26, 28} reads it |
+| controller min / max | op 65 / op 66 {98, 29: True, 26: 0, 28: knob, 119: value in the knob's own units} (2026-12-12) | none; sent while the slider moves |
+| MIDI bypass assign / clear | op 37 {98, 95: 5, 96: 300, 74: 0, 71: CC}; 71: 0 clears (2026-12-12) | {0: 9, 1: CC, 4: 2, …}, kind 34 |
+| snapshots switch the block | op 102 {98, 59: on/off} (2026-12-12) | kind 51 {98, 59} |
 | undo | no request of its own: HX Edit sends the inverse change | |
 
 - 118:16 is the preset tempo (it was 120 BPM in the 2026-12-08 capture, not the preset index).
 - After adding a block HX Edit reads op 23 + op 22 again and op 33.
 - t2 op 109 {64: model id, 106: False} before a model change: unknown, answered 0.
-- Not yet known: which footswitch number 102 means (0-based?), what 74/71 code (EXP 1 was probably 74: 1, 71: 4),
-  setting a controller's min/max.
+- Numbering: 102 is the footswitch less one (FS1 = 0). 74 is the source: EXP 1-2 = 1-2, FS1-6 = 3-8, MIDI = 9; 71 is the
+  MIDI CC, or 4 for the others. The MIDI bypass request has 74: 0 and 71 = the CC.
+- After op 37 changed EXP 2 to MIDI, its answer still had the old max and op 36 gave the whole range, so the builder
+  always sends op 65 and op 66 after an assignment.
 
 - HX Edit 3.82 no longer allows `DYLD_INSERT_LIBRARIES`: `tools/usb/capture_hxedit.sh` needs an ad-hoc re-signed copy
   (`ditto` the app into `usblog/`, `xattr -cr`, `codesign --force --deep --sign -`, then `HX_EDIT=<copy> capture_hxedit.sh`).
