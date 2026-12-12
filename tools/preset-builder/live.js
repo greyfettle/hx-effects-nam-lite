@@ -7,7 +7,7 @@
 // ("Live requests" there, captures 2026-12-10 and 2026-12-12): op 40 new model in place, op 39 add, op 28 clear, op 43 move, op 46/47 split/merge, op 30 with
 // 29: False for Trails, op 30 at places 11/21 for the split/merge knobs; after them the unit is read back and compared.
 // Footswitches (op 56/57), controllers (op 37, their min/max op 65/66), MIDI bypass (op 37) and snapshot bypass (op 102)
-// go live as well. What can't (swapping two blocks, snapshots and the knobs they change, a cab's Mic, loopers) waits
+// go live as well, and so does the tempo (op 25; its box is tempo.js's). What can't (swapping two blocks, snapshots and the knobs they change, a cab's Mic, loopers) waits
 // for "Apply to unit": the preset is written to its slot, read back and loaded, as Send does it.
 // Changes made on the unit come back into the editor: on/off, block selection and preset changes are announced by the
 // unit; knob moves aren't, so the running preset is read once a second while nothing waits to be sent. "Save to slot" keeps the live edits on the unit (op 71, as HX Edit saves).
@@ -184,6 +184,14 @@
     if (!m || !L.follow) return;
     const kind = m[105], d = m[106] && m[106][106];
     if (kind === 49 || kind === 8 || kind === 4) L.pollAt = 0;          // read the unit at once
+    if (kind === 22 && d && d[118] === 16) {                            // the tempo (118: 16)
+      L.pollAt = 0; L.lastBlob = null;
+      // the unit isn't read while changes wait for Apply: take the tempo from here, or Apply would put the old one back
+      if (L.ready && L.structural && Date.now() - L.lastEdit > 2000 && typeof d[119] === "number" && !sameVal(d[119], state.snaps.bpm ?? null)) {
+        const sn = state.snaps, old = sn.bpm;
+        takeTempo(d[119], sn.bpms && sn.bpms.map((x, k) => k === sn.cur || sameVal(x, old) ? d[119] : x));
+      }
+    }
     // a selection made on the unit; the unit also announces one after the editor's own changes (a move, an add), and
     // following that could move the editor's selection off the empty place just picked (2026-12-10): skip those
     const ours = Date.now() - Math.max(L.lastEdit, L.lastSent || 0) < 2000;
@@ -221,6 +229,14 @@
     for (const pos of b.keys()) if (!a.has(pos)) out.push(`place ${pos} removed`);
     return out;
   }
+  function takeTempo(bpm, bpms) {
+    if (!sameVal(bpm, L.base.tempo)) log(`from the unit: tempo ${bpm}`);
+    state.snaps.bpm = bpm; state.snaps.bpms = bpms || undefined;
+    L.base.tempo = bpm;
+    const was = L.following;
+    L.following = true;
+    try { if (window.TEMPO) TEMPO.show(); save(); } finally { L.following = was; }
+  }
   // the editor <- changes made on the unit
   async function follow(api) {
     const seq = L.editSeq;
@@ -232,6 +248,9 @@
     L.lastBlob = cur.blob;
     const newPreset = cur.index !== L.slot;
     const u = modelOf(cur.blob);
+    if (!newPreset && u.m.tempo != null && u.tempos !== temposOf(state)) {   // on its own: it needs no redraw and never an Apply
+      takeTempo(...JSON.parse(u.tempos));
+    }
     const diffs = blockDiffs(u.m.blocks, L.base.blocks);
     if (!newPreset && !u.r.moved && u.m.sig === L.base.sig && !diffs.length) return;   // nothing the editor shows
     if (L.structural || u.r.moved) {
@@ -300,15 +319,16 @@
     };
     const f32 = (k, x) => typeof x === "number" ? Math.fround(x) : x;
     const sigs = Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, JSON.stringify(v, f32)]));
-    return { blocks, sig: JSON.stringify(sigs), sigs, split: pathB ? state.split : null, merge: pathB ? state.merge : null,
+    return { blocks, tempo: state.snaps.bpm ?? null, sig: JSON.stringify(sigs), sigs, split: pathB ? state.split : null, merge: pathB ? state.merge : null,
              flow: { split: flowValues("split"), merge: flowValues("merge") } };
   }
+  const temposOf = s => JSON.stringify([s.snaps.bpm ?? null, s.snaps.bpms || null]);   // the preset's and the snapshots' (tempo.js)
   // the model of a preset blob, without touching the editor: loadFromBlob works on the builder's global state, so it
   // gets a copy for the length of the call (the editor's own objects, which its knobs hold on to, stay as they are)
   function modelOf(blob) {
     const saved = state;
     state = JSON.parse(JSON.stringify(saved));
-    try { const r = loadFromBlob(blob); return { m: model(), r, rows: state.rows }; }
+    try { const r = loadFromBlob(blob); return { m: model(), r, rows: state.rows, tempos: temposOf(state) }; }
     finally { state = saved; }
   }
 
@@ -465,6 +485,9 @@
     for (const kind of ["split", "merge"]) cur.flow[kind].forEach((v, i) => {
       if (!sameVal(v, base.flow[kind][i])) L.pending.set(kind + ":" + i, { pos: kind === "split" ? 11 : 21, i, v, type: typeof v === "boolean" ? 1 : 3 });
     });
+    // the tempo: op 25 {118: 16 (the tempo), 119: BPM}, as HX Edit sends it; only the latest of a run of taps goes
+    if (cur.tempo !== null && !sameVal(cur.tempo, base.tempo)) { L.pending.set("tempo", { tempo: cur.tempo }); log(`queue tempo ${cur.tempo}`); }
+    base.tempo = cur.tempo;
     if (!L.structural || plan.length) { L.base = { ...cur, blocks: newBase }; }
     else {                                                 // keep the old structure as the baseline: Apply is needed
       for (const [pos, x] of newBase) if (base.blocks.has(pos) && base.blocks.get(pos).name === x.name) base.blocks.set(pos, x);
@@ -476,12 +499,13 @@
   // one queued item -> its request
   function send(api, it) {
     if (it.op) return request(api, it.op, it.args);
+    if ("tempo" in it) return request(api, 25, PRESET.M([118, 16], [119, PRESET.F(it.tempo)]));
     if ("on" in it) return request(api, 41, PRESET.M([98, it.pos], [59, !!it.on]));
     if ("end" in it) return request(api, it.end === "min" ? 65 : 66, PRESET.M([98, it.pos], [29, true], [26, 0], [28, it.i], [119, typed(it)]));
     if ("trails" in it) return request(api, 30, PRESET.M([98, it.pos], [29, false], [26, 0], [28, 0], [119, it.trails]));
     return request(api, 30, PRESET.M([98, it.pos], [29, true], [26, 0], [28, it.i], [119, typed(it)]));
   }
-  const describe = it => it.what || `place ${it.pos}` + ("on" in it ? ", on/off" : "trails" in it ? ", Trails" : `, knob ${it.i + 1}${it.end ? " " + it.end : ""}`);
+  const describe = it => it.what || ("tempo" in it) && "tempo" || `place ${it.pos}` + ("on" in it ? ", on/off" : "trails" in it ? ", Trails" : `, knob ${it.i + 1}${it.end ? " " + it.end : ""}`);
   async function flush(api) {
     L.lastSent = Date.now();
     const items = [...L.ops.splice(0), ...L.pending.values()];
@@ -596,7 +620,7 @@
     let cur;
     try { cur = await run(readCurrent); }
     catch (e) {
-      // the unit can stop answering in a session that still looks open ("no reply from the unit", iPad, 2026-12-12):
+      // the unit can stop answering in a session that still looks open ("no reply from the unit", 2026-12-12):
       // every later read failed too, so open a new session and read there, once
       if (!L.on || !/no reply|no answer|stopped acknowledging/.test(e.message)) throw e;
       log(`${e.message}: opening a new session`);
@@ -815,7 +839,7 @@
 
   // every edit in the builder ends in save(): check it for changes to send
   const builderSave = window.save;
-  L.internals = { model, onEdit, modelOf, verify, follow };            // for checking the diff in the console without a unit
+  L.internals = { onNote, model, onEdit, modelOf, verify, follow };            // for checking the diff in the console without a unit
   window.save = function () {
     const r = builderSave.apply(this, arguments);
     try { placeSwitch(); placeBar(); onEdit(); } catch (e) { console.error(e); }
