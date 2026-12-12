@@ -111,6 +111,13 @@ A custom effect goes into an .hlx as the stock block it took over (mono), with i
 tempo, for the preset and its snapshots; with the box empty, Send keeps the tempo the slot has. The unit's Global Settings
 choose whether the snapshots', the preset's or one global tempo counts.
 
+## Global settings
+
+`globals.js` adds **Set Globals…** to the top bar: the unit's Global Settings on a page of their own, read from the unit, with
+**Save a copy** to keep them as a file. Only preset Numbering can be changed from the page so far (its ids are in `WRITABLE`); the
+unit's screen shows the new numbers at the next bank or screen change. Master Volume, the Global EQ and the input gate
+show with this repo's firmware only.
+
 ## Live editing
 
 `live.js` adds a **Live edit** button to the top bar, beside Send to unit. Turned on, it keeps one USB session open, opens the preset
