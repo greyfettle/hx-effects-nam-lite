@@ -106,6 +106,9 @@
       }
     }
   }
+  // for globals.js: fn(api) in the live session while that's on (its requests are type 6 too), else in one of its own
+  L.unit = fn => L.on ? run(fn) : session(fn);
+  L.request = request;
   function openLive() {
     L.stop = false;
     L.session = session(loop);
@@ -769,7 +772,7 @@
   #hxlive { position: fixed; right: 16px; top: 16px; z-index: 50; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     max-width: min(760px, calc(100vw - 32px)); padding: 10px 12px; border-radius: 14px; background: rgba(24,26,31,.94); color: #eceef2;
     font: 14px -apple-system, system-ui, sans-serif; box-shadow: 0 8px 28px rgba(0,0,0,.35); }
-  /* edits waiting for Apply: the whole bar says so, not only its button (Allen missed the button, 2026-12-11) */
+  /* edits waiting for Apply: the whole bar says so, not only its button (the button alone was missed, 2026-12-11) */
   #hxlive.pending { box-shadow: 0 0 0 2px #ffb020, 0 8px 28px rgba(0,0,0,.35); }
   #hxlive.pending .st { color: #ffcc66; opacity: 1; }
   #hxlive button { font: inherit; border: 0; border-radius: 9px; padding: 7px 12px; background: #353a45; color: #eceef2; }
