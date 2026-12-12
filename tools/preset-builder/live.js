@@ -6,7 +6,8 @@
 // docs/hxedit-preset-format.md, "On the wire"). Block structure goes live too, with HX Edit's requests
 // ("Live requests" there, captures 2026-12-10 and 2026-12-12): op 40 new model in place, op 39 add, op 28 clear, op 43 move, op 46/47 split/merge, op 30 with
 // 29: False for Trails, op 30 at places 11/21 for the split/merge knobs; after them the unit is read back and compared.
-// Changes that can't go live (swapping two blocks, footswitches, controllers, MIDI/snapshot bypass, snapshots) wait
+// Footswitches (op 56/57), controllers (op 37, their min/max op 65/66), MIDI bypass (op 37) and snapshot bypass (op 102)
+// go live as well. What can't (swapping two blocks, snapshots and the knobs they change, a cab's Mic, loopers) waits
 // for "Apply to unit": the preset is written to its slot, read back and loaded, as Send does it.
 // Changes made on the unit come back into the editor: on/off, block selection and preset changes are announced by the
 // unit; knob moves aren't, so the running preset is read once a second while nothing waits to be sent. "Save to slot" keeps the live edits on the unit (op 71, as HX Edit saves).
@@ -19,7 +20,7 @@
   const originalSession = FLASHER.irSession;
   const L = {
     on: false, ready: false, stop: false, api: null,
-    jobs: [], pending: new Map(), ops: [], adopt: new Map(), touched: new Set(),   // adopt: place -> take the unit's footswitch too               // ops: structure changes, in order, sent before pending knobs
+    jobs: [], pending: new Map(), ops: [], adopt: new Map(), touched: new Set(), snaps: new Set(),   // adopt: place -> take the unit's footswitch too               // ops: structure changes, in order, sent before pending knobs
     base: null, slot: null, structural: false, outOfSync: false, busy: false, msg: "",
     // following the unit: it announces on/off, block selection and preset changes, but not knob moves, so the running
     // preset is read every pollMs while nothing is queued (reads only; the baseline moves with the editor, so nothing
@@ -118,7 +119,7 @@
   function paused(fn, what) {
     const go = async () => {
       if (!L.on) return session(fn);
-      L.pausing = true; L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null; bar();
+      L.pausing = true; L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.snaps.clear(); L.verify = false; L.selSent = null; bar();
       log(`pausing the live session for ${what}`);
       L.stop = true;
       await L.session.catch(() => {});
@@ -148,7 +149,7 @@
           catch (e) { log("failed: " + e.message); job.reject(e); if (e.code === "gone") throw e; }
           continue;
         }
-        if ((L.pending.size || L.ops.length) && L.ready) { await flush(api); continue; }
+        if ((L.pending.size || L.ops.length || L.verify) && L.ready) { await flush(api); continue; }
         if (L.follow && L.ready && !L.structural && Date.now() >= L.pollAt) { L.pollAt = Date.now() + L.pollMs; await follow(api); continue; }
         await api.ch.pump(30);                             // keeps the connection acknowledged and heartbeating
         drainNotes(api.notes);
@@ -350,17 +351,25 @@
     if (cur.merge !== null && cur.merge !== base.merge) plan.push([47, PRESET.M([98, cur.merge]), `merge to ${cur.merge}`]);
     // 4. new models in place, and blocks added in empty places; then all their values go as knobs
     const fresh = [];
-    // controllers: op 37 assigns a knob {74: source, 71: MIDI CC or 4} and with 74: 0, 71: 0 clears it (HX Edit,
-    // 2026-12-10). It sets no range: the unit starts a new assignment at the knob's whole range, so a changed min/max
-    // needs Apply
+    // controllers (HX Edit, 2026-12-10 and 2026-12-12): op 37 assigns a knob {74: source, 71: MIDI CC or 4} and with
+    // 74: 0, 71: 0 clears it; op 65 sets its min and op 66 its max, in the knob's own values. An assignment's answer
+    // and a read right after it disagreed about the range it starts with, so both ends always follow an assignment.
+    // Ranges are queued like knobs (only the latest value of a dragged slider goes)
+    const ranges = [];
+    const rangeOps = (p, ki, x, y, type) => {
+      if (type !== 2 && type !== 3) return;                // a switch has no range
+      for (const [end, k] of [["min", 1], ["max", 2]])
+        if (x[k] != null && (!y || !sameVal(x[k], y[k]))) ranges.push([`${p}:${ki}:${end}`, { pos: p, i: +ki, end, v: x[k], type }]);
+    };
     const SRC = { exp1: 1, exp2: 2, fs1: 3, fs2: 4, fs3: 5, fs4: 6, fs5: 7, fs6: 8, midi: 9 };
-    const ctlOps = (p, a, b) => {
+    const ctlOps = (p, a, b, types) => {
       for (const ki of new Set([...Object.keys(a), ...Object.keys(b)])) {
         const x = b[ki], y = a[ki], at = [[98, p], [29, true], [26, 0], [28, +ki]];
         if (!x) { plan.push([37, PRESET.M(...at, [74, 0], [71, 0], [129, false]), `place ${p} knob ${+ki + 1}: no controller`]); continue; }
-        if (y && x[0] === y[0] && x[3] === y[3]) { if (!sameVal(x[1], y[1]) || !sameVal(x[2], y[2])) reasons.push(`place ${p}: a controller's range changed`); continue; }
+        if (y && x[0] === y[0] && x[3] === y[3]) { rangeOps(p, ki, x, y, types[ki]); continue; }
         if (!(x[0] in SRC)) { reasons.push(`place ${p}: controller ${x[0]}`); continue; }
         plan.push([37, PRESET.M(...at, [74, SRC[x[0]]], [71, x[0] === "midi" ? +x[3] : 4], [129, false]), `place ${p} knob ${+ki + 1}: controller ${x[0]}`]);
+        rangeOps(p, ki, x, null, types[ki]);
       }
     };
     for (const p of changed) {
@@ -374,7 +383,7 @@
       // the unit keeps the old block's footswitch on a new model, and gives an added block a free one (capture
       // 2026-12-10): the editor takes the unit's, unless it names one itself
       if (x.fs) plan.push([56, PRESET.M([98, p], [102, x.fs - 1]), `place ${p} on footswitch ${x.fs}`]);
-      ctlOps(p, {}, x.ctlMap);
+      ctlOps(p, {}, x.ctlMap, x.types);
       L.adopt.set(p, !x.fs);
       fresh.push(p);
     }
@@ -384,15 +393,28 @@
       if (!x || fresh.includes(p)) continue;
       const was = movedTo.has(p) ? base.blocks.get(moves.find(m => m.to === p).from) : base.blocks.get(p);
       if (!was) continue;
-      if (was.extra !== x.extra) { reasons.push(`place ${p}: its MIDI/snapshot bypass or snapshot knobs changed`); continue; }
-      if (was.ctls !== x.ctls) ctlOps(p, was.ctlMap, x.ctlMap);
+      if (was.extra !== x.extra) {
+        const [cc0, fixed0, knobs0] = JSON.parse(was.extra), [cc, fixed, knobs] = JSON.parse(x.extra);
+        if (JSON.stringify(knobs0) !== JSON.stringify(knobs)) { reasons.push(`place ${p}: its snapshot knobs changed`); continue; }
+        if (cc !== cc0) {
+          // MIDI bypass: op 37 with 95: 5, 96: 300 in place of a knob, 71 the CC; 71: 0 clears it, so CC 0 needs Apply.
+          // A changed CC is cleared first (only setting one and clearing it were captured)
+          if (cc === 0) { reasons.push(`place ${p}: MIDI bypass on CC 0`); continue; }
+          const byp = n => PRESET.M([98, p], [95, 5], [96, 300], [74, 0], [71, n]);
+          if (cc0 !== null) plan.push([37, byp(0), `place ${p}: no MIDI bypass`]);
+          if (cc !== null) plan.push([37, byp(cc), `place ${p}: MIDI bypass CC ${cc}`]);
+        }
+        // whether snapshots switch the block: op 102
+        if (fixed !== fixed0) { plan.push([102, PRESET.M([98, p], [59, !fixed]), `place ${p}: ${fixed ? "same in all snapshots" : "snapshots switch it"}`]); L.snaps.add(p); }
+      }
+      if (was.ctls !== x.ctls) ctlOps(p, was.ctlMap, x.ctlMap, x.types);
       // footswitches: op 56 puts the block on a switch (taking it off its old one), op 57 takes it off; 102 = switch - 1
       if (was.fs !== x.fs) plan.push(x.fs ? [56, PRESET.M([98, p], [102, x.fs - 1]), `place ${p} on footswitch ${x.fs}`]
                                                : [57, PRESET.M([98, p], [102, was.fs - 1]), `place ${p} off footswitch ${was.fs}`]);
     }
     if (reasons.length) {                                 // Apply is needed; knobs on unchanged blocks still go live
       notLive(reasons[0]);
-      plan.length = 0; fresh.length = 0; moves.length = 0; movedTo.clear();
+      plan.length = 0; fresh.length = 0; moves.length = 0; movedTo.clear(); ranges.length = 0; L.snaps.clear();
     }
 
     // ---- send: knobs already queued first (they name places as they were), then the structure, then values ----
@@ -405,6 +427,7 @@
       for (const [, , what] of plan) for (const m of what.matchAll(/place (\d+)(?: to (\d+))?/g)) L.touched.add(+m[1]), m[2] && L.touched.add(+m[2]);
       L.verify = true;
     }
+    for (const [key, it] of ranges) L.pending.set(key, it);   // after the plan: the assignment goes first
     const newBase = new Map();
     for (const [pos, x] of cur.blocks) {
       const isFresh = fresh.includes(pos);
@@ -440,10 +463,11 @@
   function send(api, it) {
     if (it.op) return request(api, it.op, it.args);
     if ("on" in it) return request(api, 41, PRESET.M([98, it.pos], [59, !!it.on]));
+    if ("end" in it) return request(api, it.end === "min" ? 65 : 66, PRESET.M([98, it.pos], [29, true], [26, 0], [28, it.i], [119, typed(it)]));
     if ("trails" in it) return request(api, 30, PRESET.M([98, it.pos], [29, false], [26, 0], [28, 0], [119, it.trails]));
     return request(api, 30, PRESET.M([98, it.pos], [29, true], [26, 0], [28, it.i], [119, typed(it)]));
   }
-  const describe = it => it.what || `place ${it.pos}` + ("on" in it ? ", on/off" : "trails" in it ? ", Trails" : `, knob ${it.i + 1}`);
+  const describe = it => it.what || `place ${it.pos}` + ("on" in it ? ", on/off" : "trails" in it ? ", Trails" : `, knob ${it.i + 1}${it.end ? " " + it.end : ""}`);
   async function flush(api) {
     L.lastSent = Date.now();
     const items = [...L.ops.splice(0), ...L.pending.values()];
@@ -469,7 +493,8 @@
   // after structure changes: does the unit now hold what the editor shows? (the requests are HX Edit's, 2026-12-10,
   // but the editor's way of sending them is new: a mismatch is reported, never silently "fixed")
   async function verify(api) {
-    const cur = await readCurrent(api, true);
+    const seq = L.editSeq, cur = await readCurrent(api, true);
+    if (seq !== L.editSeq) { L.verify = true; return; }    // edited while it was read: send that, then compare
     L.lastBlob = cur.blob;
     const u = modelOf(cur.blob);
     let ed = model();
@@ -523,7 +548,13 @@
       } finally { L.following = false; }
       log(`kept the unit's footswitch/bypass settings at place ${adopted.join(", ")}`);
     }
-    L.adopt.clear(); L.touched.clear();
+    // a block that snapshots switch (or no longer do) keeps the unit's on/off per snapshot, where the editor filled in
+    // its own guess: take the unit's
+    for (const p of L.snaps) {
+      const r = p >= 12 ? 1 : 0, sl = p - (r ? 12 : 1), b = state.rows[r][sl], ub = u.rows[r][sl];
+      if (b && ub && b.model === ub.model && ub.snap) b.snap = ub.snap.slice();
+    }
+    L.adopt.clear(); L.touched.clear(); L.snaps.clear();
     if (!diffs.length) { log("unit matches the editor"); return; }
     log("after the change the unit differs: " + diffs.join(", "));
     L.ready = false; L.outOfSync = true;
@@ -540,7 +571,7 @@
   }
   // the editor <- the unit's running preset
   async function reread() {
-    L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null;
+    L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.snaps.clear(); L.verify = false; L.selSent = null;
     status("Reading the unit…");
     const cur = await run(readCurrent);
     L.lastBlob = cur.blob;
@@ -563,7 +594,7 @@
     L.lastBlob = cur.blob;
     const u = modelOf(cur.blob);
     const ed = model();
-    L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null;
+    L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.snaps.clear(); L.verify = false; L.selSent = null;
     if (u.r.moved || cur.index !== state.unitSlot || u.m.sig !== ed.sig) {
       log(`after the builder's action: unit ${slotName(cur.index)}, editor ${slotName(state.unitSlot)}; differs in ` +
           Object.keys(ed.sigs).filter(k => ed.sigs[k] !== u.m.sigs[k]).join(", "));
@@ -587,7 +618,7 @@
     if (!await ask(`Write the editor's preset into ${slotName(n)}, replacing what's saved there, and reload it? ` +
                    `The sound stops for a moment. It's built for the ${BUILDS[state.build]}: only do this if your unit runs exactly that.`,
                    APPLY_KEY, "Apply")) return;
-    L.applying = true; L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null; bar();
+    L.applying = true; L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.snaps.clear(); L.verify = false; L.selSent = null; bar();
     status(`Writing ${slotName(n)}…`);
     try {
       await paused(async api => {
@@ -671,7 +702,7 @@
     try { await reread(); } catch (e) { status(e.message); if (!L.ready) stop(); }
   }
   function off(ended) {
-    L.on = false; L.ready = false; L.stop = true; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null;
+    L.on = false; L.ready = false; L.stop = true; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.snaps.clear(); L.verify = false; L.selSent = null;
     FLASHER.irSession = originalSession;
     if (!ended) status("");
     bar();

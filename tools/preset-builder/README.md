@@ -108,13 +108,17 @@ A custom effect goes into an .hlx as the stock block it took over (mono), with i
 ## Live editing
 
 `live.js` adds a **Live edit** button to the top bar, beside Send to unit. Turned on, it keeps one USB session open, opens the preset
-running on the unit, and from then on sends every knob move and block on/off to the unit at once, as HX Edit does
-(type-6 op 30 and op 41: [docs/hxedit-preset-format.md](../../docs/hxedit-preset-format.md), "On the wire").
+running on the unit, and from then on sends each edit to the unit at once, with HX Edit's own requests
+([docs/hxedit-preset-format.md](../../docs/hxedit-preset-format.md), "On the wire" and "Live requests"): knobs, on/off,
+changing a block's model, adding, clearing and moving blocks, the split and merge and their knobs, Trails, footswitches,
+controllers with their min/max, MIDI bypass and snapshot bypass. After a change of structure or assignment the preset is
+read back, and the bar says so if the unit doesn't match. A block picked in the page is selected on the unit too (its
+screen doesn't move to it, as with HX Edit).
 - **Following the unit**: block selection, on/off and preset changes made on the unit come back into the editor (the
   unit announces them); knob moves on the unit aren't announced, so the running preset is read once a second while
   nothing is waiting to be sent. An edit in the page within 1.5 s holds that read off, so nothing bounces back.
-- **Not live**: adding, removing, swapping or moving blocks, routing, footswitches, controllers, snapshots, a delay's
-  Trails/Mic extras and the short loopers' knobs. The bar says which, and **Apply to unit** writes the preset into its
+- **Not live**: swapping two blocks, snapshots and the knobs they change, a cab's Mic, MIDI bypass on CC 0 and the short
+  loopers' knobs. The bar says which, and **Apply to unit** writes the preset into its
   slot, reads it back and reloads it (the same route as Send), after asking.
 - **Save to 1A…** keeps the live edits on the unit (op 71, as HX Edit saves). Until then they're lost when the unit
   changes preset.
