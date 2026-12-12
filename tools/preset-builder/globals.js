@@ -1,6 +1,6 @@
 // globals.js - the unit's Global Settings on a page of their own ("Set Globals…" in the top bar). Loaded
 // after live.js, whose session and request() it uses. It reads with op 24 {118: id} (as HX Edit does when it connects).
-// Step 2 (2026-12-12): the settings in WRITABLE, and no others, can be changed: op 25 {118: id, 119: value}, then read back.
+// Since 2026-12-12 the settings in WRITABLE, and no others, can be changed: op 25 {118: id, 119: value}, then read back.
 // Globals aren't in a preset, so the spare slot doesn't protect them: add an id there only after trying it on a unit.
 //
 // Ids, types and value names come from the stock 3.80 firmware (HANDOVER.md, "Global Settings tables"), the layout from the unit's own
@@ -11,6 +11,8 @@
   const OFFON = ["Off", "On"], LEVEL = ["Inst", "Line"], MODE = ["Momentary", "Latching"], POS = ["Snapshot", "Preset", "Global"],
         PORTS = ["Off", "MIDI", "USB", "Both"];
   const hz = v => v >= 1000 ? `${+(v / 1000).toFixed(2)} kHz` : `${+v.toFixed(1)} Hz`, db = v => `${v > 0 ? "+" : ""}${v.toFixed(1)} dB`;
+  // the unit only looks at these when it next draws its switches or the preset's name
+  const LATER = ". The unit shows a change once you switch mode, bank or preset";
   // [id, name, options or a function for the text, what it does]
   const PAGES = [
     ["Ins/Outs", [
@@ -36,11 +38,11 @@
       [65, "Tempo pitch", ["Authentic", "Transparent"], "Whether delay repeats bend in pitch when you tap a new tempo"],
       [82, "Pedal 1 jack", ["EXP 1", "Ext amp 1"], "An expression pedal, or channel switching for an amp"],
       [83, "Pedal 2 jack", ["EXP 2", "Ext amp 2"], "The same for the second jack"],
-      [27, "Numbering", ["1A–32D", "0–127"], "How presets are numbered on the unit"],
+      [27, "Numbering", ["1A–32D", "0–127"], "How presets are numbered on the unit" + LATER],
       [103, "Snapshot reselect", ["Reload", "Toggle"], "Pressing the current snapshot's switch again: load it again, or go back to the previous one"]]],
     ["Switches", [
       [17, "Stomp select", ["Touch", "Press", "Both"], "What selects a block on the unit: touching its switch, pressing it, or either"],
-      [19, "Stomp mode", ["4 switches", "6 switches"], "With 4, FS1 and FS4 go up and down"],
+      [19, "Stomp mode", ["4 switches", "6 switches"], "In Stomp mode: 4 makes the two left switches up and down, 6 gives all six to your blocks. The unit shows a change once you leave Stomp mode and come back"],
       [18, "Preset mode", MODE, "Momentary goes back to Stomp mode after you pick a preset"],
       [67, "Snapshot mode", MODE, "Momentary leaves Snapshot mode after you pick a snapshot"],
       [20, "Up/Down switches", ["Banks", "Presets", "Snapshots"], "What FS1 and FS4 step through"],
@@ -56,18 +58,26 @@
       [13, "Receive MIDI clock", ["Off", "MIDI", "USB", "Auto"], "Follow another device's tempo"],
       [76, "Send MIDI clock", PORTS, ""],
       [14, "Tempo", POS, "Whether each snapshot, each preset or the whole unit has its own tempo"],
-      // the unit's own BPM knob shows the tempo in use (16), whatever Tempo says; 15 is only the stored global one
-      [16, "BPM", v => `${+v.toFixed(1)} BPM`, "The tempo in use now, as on the unit's screen"],
-      [15, "Stored global BPM", v => `${+v.toFixed(1)} BPM`, "The tempo kept for when Tempo is Global; the unit's screens don't show it otherwise"],
+      // two tempos (3.80 firmware, the BPM knob at 0x28088712 and TAP at 0x280bd72a): with Tempo on Snapshot or Preset the unit
+      // reads and writes 16, on Global 15. The page shows one BPM, the one that counts (bpmId), as the unit does. Writing the
+      // other one changes what's playing but not the setting (seen on a unit, 2026-12-12), so it's never written
+      [16, "Preset or snapshot BPM", v => `${+v.toFixed(1)} BPM`, ""],
+      [15, "Global BPM", v => `${+v.toFixed(1)} BPM`, "Used when Tempo is set to Global"],
       [11, "USB MIDI", OFFON, "Send and receive MIDI over USB too"],
       [12, "Receive program changes", PORTS, ""],
       [77, "Send program changes", PORTS, "Send one when you pick a preset"],
       [135, "Snapshot CC send", OFFON, "Send a MIDI CC when you pick a snapshot"]]],
     ["Displays", [
-      [25, "LED rings", ["Off/Bright", "Dim/Bright"], "How a bypassed block's switch is lit"],
+      [25, "LED rings", ["Off/Bright", "Dim/Bright"], "How a bypassed block's switch is lit" + LATER],
       [26, "Tap LED", OFFON, "The flashing TAP light"]]],
   ];
-  const WRITABLE = new Set([27]);                            // Numbering
+  // the pages that don't set a level or the tone, the tempos (15, 16) through bpmId
+  const WRITABLE = new Set(PAGES.filter(([t]) => ["Preferences", "Switches", "Pedals", "MIDI and tempo", "Displays"].includes(t))
+    .flatMap(([, items]) => items.map(([id]) => id)));
+  const BPM = 16, GLOBAL_BPM = 15, CHANNEL = 9, TEMPO = 14;
+  const bpmId = mode => Number(mode) === 2 ? GLOBAL_BPM : BPM, isBpm = id => id === BPM || id === GLOBAL_BPM;
+  const bpmHelp = mode => ["This snapshot's tempo", "This preset's tempo", "The global tempo, for every preset"][Number(mode)] || "";
+  const same = (a, b) => typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 0.01 : Number(a) === Number(b);
   const ALL = PAGES.flatMap(([page, items]) => items.map(([id, name, how, , own]) => ({ id, name, how, page, own })));
   const text = (it, v) => {
     if (typeof it.how === "function") return typeof v === "number" ? it.how(v) : String(v);
@@ -108,6 +118,9 @@
   #hxglobals .opts span:first-child { border-left: 0; }
   #hxglobals .opts span.on { background: var(--accent); color: #04121c; font-weight: 700; }
   #hxglobals .val { font-weight: 700; font-size: 15px; font-variant-numeric: tabular-nums; }
+  #hxglobals select, #hxglobals .num input { min-height: 40px; padding: 7px 10px; background: var(--panel-3); border: 1px solid var(--line); border-radius: 9px; font-size: 16px; }
+  #hxglobals .num { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+  #hxglobals .num input { width: 92px; color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
   #hxglobals .none { color: var(--muted); }`;
   document.head.append(css);
 
@@ -134,14 +147,21 @@
   function draw() {
     again.disabled = busy; keep.disabled = busy || !values;
     every.textContent = opened.size ? "Close all" : "Open all";
-    const focus = cols.contains(document.activeElement) && document.activeElement.dataset.k;
+    let focus = cols.contains(document.activeElement) && document.activeElement.dataset.k;
     const panels = PAGES.map(([title, items], n) => {
       const shown = items.filter(([id, , , , own]) => !own || (values && values.has(id) && values.get(id) !== undefined));
       if (!shown.length) return null;
       const isOpen = opened.has(title);
       const sets = el("div", { class: "sets", id: "hxg" + n, hidden: !isOpen }, shown.map(([id, name, how, help]) => {
+        // the BPM row is whichever tempo counts; below it the global one, while that isn't it
+        const inUse = isBpm(id) && values ? bpmId(values.get(TEMPO)) : null;
+        if (id === GLOBAL_BPM && inUse === GLOBAL_BPM) return null;
+        if (id === BPM) { if (inUse) id = inUse; name = "BPM"; help = values ? bpmHelp(values.get(TEMPO)) : ""; }
         const v = values ? values.get(id) : undefined;
         const right = v === undefined ? el("span", { class: "none" }, values ? "not read" : "–")
+          : isBpm(id) && id === inUse ? bpmBox(id, v)
+          : id === CHANNEL && WRITABLE.has(id) ? el("select", { disabled: busy, "aria-label": name, onchange: e => change(id, Number(e.target.value)) },
+            Array.from({ length: 17 }, (_, i) => el("option", { value: i, selected: i === v }, how(i))))
           : typeof how === "function" || !(Number(v) in how) ? el("span", { class: "val" }, text({ how }, v))
           : WRITABLE.has(id) ? el("span", { class: "opts", role: "group", "aria-label": name }, how.map((o, i) =>
             el("button", { class: i === Number(v) ? "on" : "", "aria-pressed": String(i === Number(v)), disabled: busy, "data-k": `${id}/${i}`, onclick: () => change(id, i) }, o)))
@@ -158,7 +178,21 @@
     // two fixed columns, so opening a section never moves another to the other side
     const half = PAGES.length / 2;
     cols.replaceChildren(...[panels.slice(0, half), panels.slice(half)].map(p => el("div", { class: "col" }, p)));
+    if (refocus && !busy) { focus = refocus; refocus = null; }
     if (focus) { const f = [...cols.querySelectorAll("[data-k]")].find(x => x.dataset.k === focus); if (f) f.focus({ preventScroll: true }); }
+  }
+
+  function bpmBox(id, v) {
+    const box = el("input", { type: "number", inputmode: "decimal", min: 20, max: 240, step: "any", value: +v.toFixed(1), disabled: busy, "aria-label": "BPM" });
+    const set = () => {
+      const n = Math.round(Number(box.value) * 10) / 10;
+      if (!box.isConnected || busy || same(n, +v.toFixed(1))) return;
+      if (!(n >= 20 && n <= 240)) { tell("BPM goes from 20 to 240.", true); box.value = +v.toFixed(1); return; }
+      change(id, n);
+    };
+    box.addEventListener("change", set);
+    box.addEventListener("keydown", e => { if (e.key === "Enter") set(); });
+    return el("span", { class: "num" }, box, "BPM");
   }
 
   // one value from the unit; undefined when it refuses the id
@@ -167,24 +201,37 @@
     return r.status === 0 && r.result && r.result[118] === id ? r.result[119] : undefined;
   }
 
-  async function change(id, i) {
-    const it = ALL.find(x => x.id === id), L = window.HXLIVE;
-    if (busy || !WRITABLE.has(id) || !values || Number(values.get(id)) === i) return;
-    busy = true; tell(`Changing ${it.name} to ${it.how[i]}…`); draw();
+  let refocus = null;                                        // the button just pressed, which is off while the unit answers
+  async function change(id, want) {
+    const it = isBpm(id) ? { name: "BPM", how: v => String(+v.toFixed(1)) } : ALL.find(x => x.id === id), L = window.HXLIVE;
+    if (busy || !WRITABLE.has(id) || !values || values.get(id) === undefined || same(values.get(id), want)) return;
+    refocus = Array.isArray(it.how) ? `${id}/${want}` : null;
+    busy = true; tell(`Changing ${it.name} to ${text(it, want)}…`); draw();
     let sent = false;
     try {
       await L.unit(async api => {
+        if (isBpm(id)) {                                     // Tempo may have been changed on the unit since it was read
+          const mode = await get(L, api, TEMPO);
+          values.set(TEMPO, mode);
+          if (bpmId(mode) !== id) {
+            for (const x of [BPM, GLOBAL_BPM]) values.set(x, await get(L, api, x));
+            throw new Error("the Tempo setting was changed on the unit, so nothing was sent. The page now shows the tempo it uses");
+          }
+        }
         const now = await get(L, api, id);                   // as it is at this moment, and which type the unit uses for it
-        if (typeof now !== "boolean" && !Number.isInteger(now)) throw new Error(`the unit didn't give ${it.name} first, so nothing was sent`);
+        const ok = isBpm(id) ? typeof now === "number" : typeof now === "boolean" || Number.isInteger(now);
+        if (!ok) throw new Error(`the unit didn't give ${it.name} first, so nothing was sent`);
         values.set(id, now);
-        if (Number(now) === i) { tell(`${it.name} was already ${it.how[i]} on the unit.`); return; }
+        if (same(now, want)) { tell(`${it.name} was already ${text(it, want)} on the unit.`); return; }
         sent = true;
-        const r = await L.request(api, 25, PRESET.M([118, id], [119, typeof now === "boolean" ? !!i : i]));
+        const r = await L.request(api, 25, PRESET.M([118, id], [119, isBpm(id) ? PRESET.F(want) : typeof now === "boolean" ? !!want : want]));
         const after = await get(L, api, id);
-        values.set(id, after);
+        values.set(id, after); at = new Date();
+        // which tempo is in use goes with these two
+        if (id === TEMPO || isBpm(id)) for (const x of [BPM, GLOBAL_BPM]) if (x !== id) values.set(x, await get(L, api, x));
         const said = r.status === 0 ? "" : ` (the unit answered with status ${r.status})`;
-        if (after !== undefined && Number(after) === i) tell(`${it.name} is now ${it.how[i]}, read back from the unit${said}.`);
-        else tell(`${it.name} didn't change: the unit still gives ${after === undefined ? "nothing" : text(it, after)}${said}.`, true);
+        if (after !== undefined && same(after, want)) tell(`${it.name} is now ${text(it, want)}, read back from the unit${said}.`);
+        else tell(`${it.name} didn't change: the unit still gives ${after === undefined ? "nothing" : text(it, after)}${said}.` + (isBpm(id) ? " A MIDI clock may be setting it." : ""), true);
       });
     } catch (e) {
       if (sent) values.set(id, undefined);
@@ -216,7 +263,7 @@
       values = got; at = new Date();
       const missing = ALL.filter(it => !it.own && got.get(it.id) === undefined).map(it => it.name);
       const own = ALL.some(it => it.own && got.get(it.id) !== undefined);
-      tell(`Read at ${at.toLocaleTimeString()}. Only Numbering can be changed from here so far.` +
+      tell(`Read at ${at.toLocaleTimeString()}. Levels, the gate and the EQ can't be changed from here yet.` +
         (missing.length ? ` Not given by the unit: ${missing.join(", ")}.` : "") +
         (own ? "" : " The unit gave no Master Volume, Global EQ or input gate.") + (stopped ? ` (${stopped.message})` : ""), missing.length > 0);
     } catch (e) {
