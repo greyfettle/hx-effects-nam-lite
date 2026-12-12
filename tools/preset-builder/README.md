@@ -114,9 +114,10 @@ choose whether the snapshots', the preset's or one global tempo counts.
 ## Global settings
 
 `globals.js` adds **Set Globals…** to the top bar: the unit's Global Settings on a page of their own, read from the unit, with
-**Save a copy** to keep them as a file. Preferences, Switches, Pedals, MIDI and tempo, and Displays can be changed (`WRITABLE`),
-each change read back; Ins/Outs, the gate, Master Volume and the EQ only show. The unit shows a few changes late, and the page says which. Master Volume, the Global EQ and the input gate
-show with this repo's firmware only.
+**Save a copy** to keep them as a file. Every setting can be changed, each
+change read back. What can make the level jump asks first. **Restore a copy…** shows what differs from a saved copy and sends only that.
+The firmware saves Master Volume, the Global EQ and the input gate only when a knob on the unit changes them: set from the page they work
+at once but are lost at power-off.
 
 ## Live editing
 
