@@ -105,13 +105,19 @@ paths, split and merge settings, snapshot names; not snapshot states or controll
 `.hlx`. The .hlx frame is written by the page; blocks carry the firmware's model and knob names, which are HX Edit's.
 A custom effect goes into an .hlx as the stock block it took over (mono), with its own knob values.
 
+## Tempo
+
+`tempo.js` puts a BPM box (20 to 240) and a **Tap** button beside the preset name. Send, Apply and the .hlx export carry the
+tempo, for the preset and its snapshots; with the box empty, Send keeps the tempo the slot has. The unit's Global Settings
+choose whether the snapshots', the preset's or one global tempo counts.
+
 ## Live editing
 
 `live.js` adds a **Live edit** button to the top bar, beside Send to unit. Turned on, it keeps one USB session open, opens the preset
 running on the unit, and from then on sends each edit to the unit at once, with HX Edit's own requests
 ([docs/hxedit-preset-format.md](../../docs/hxedit-preset-format.md), "On the wire" and "Live requests"): knobs, on/off,
 changing a block's model, adding, clearing and moving blocks, the split and merge and their knobs, Trails, footswitches,
-controllers with their min/max, MIDI bypass and snapshot bypass. After a change of structure or assignment the preset is
+controllers with their min/max, MIDI bypass, snapshot bypass and the tempo. After a change of structure or assignment the preset is
 read back, and the bar says so if the unit doesn't match. A block picked in the page is selected on the unit too (its
 screen doesn't move to it, as with HX Edit).
 - **Following the unit**: block selection, on/off and preset changes made on the unit come back into the editor (the
