@@ -115,6 +115,15 @@
     }).finally(() => { if (!L.pausing) off(true); });
     return L.session;
   }
+  // the same session again, when the unit has stopped answering in it
+  async function reopen() {
+    L.pausing = true; L.ready = false; L.stop = true;
+    await L.session.catch(() => {});
+    await new Promise(r => setTimeout(r, 50));             // openLive's own end-of-session handler runs before pausing ends
+    L.pausing = false;
+    if (!L.on) throw new Error("Live editing stopped");
+    openLive();
+  }
   let pauseChain = Promise.resolve();
   function paused(fn, what) {
     const go = async () => {
@@ -141,8 +150,13 @@
   }
   async function loop(api) {
     L.api = api;
+    let last = Date.now();
     try {
       while (!L.stop) {
+        // nothing in this loop waits this long without an answer: the app was in the background, and the unit's messages
+        // weren't acknowledged meanwhile (worth knowing when a "no reply" follows)
+        if (Date.now() - last > 20000) log(`the app was paused for about ${Math.round((Date.now() - last) / 1000)} s`);
+        last = Date.now();
         const job = L.jobs.shift();
         if (job) {
           try { job.resolve(await job.fn(api)); }
@@ -195,14 +209,14 @@
   }
   const sameVal = (a, b) => typeof a === "number" && typeof b === "number"
     ? Math.fround(a) === Math.fround(b) || (Number.isNaN(a) && Number.isNaN(b)) : JSON.stringify(a) === JSON.stringify(b);
-  // what differs between two models' blocks, as log text ([] when they match)
-  function blockDiffs(a, b) {
+  // what differs between two models' blocks, as log text ([] when they match). skip(x, i): a knob not to compare
+  function blockDiffs(a, b, skip = () => false) {
     const out = [];
     for (const [pos, x] of a) {
       const y = b.get(pos);
       if (!y || y.name !== x.name) { out.push(`place ${pos} is ${x.name}`); continue; }
       if (x.on !== y.on) out.push(`place ${pos} ${x.on ? "on" : "off"}`);
-      (x.vals || []).forEach((v, i) => { if (!sameVal(v, y.vals[i])) out.push(`place ${pos} knob ${i + 1} ${v}`); });
+      (x.vals || []).forEach((v, i) => { if (!sameVal(v, y.vals[i]) && !skip(x, i)) out.push(`place ${pos} knob ${i + 1} ${v}`); });
     }
     for (const pos of b.keys()) if (!a.has(pos)) out.push(`place ${pos} removed`);
     return out;
@@ -516,7 +530,10 @@
       for (const [p] of mics) if (L.base.blocks.has(p)) L.base.blocks.set(p, JSON.parse(JSON.stringify(ed.blocks.get(p))));
       log(`took the unit's Mic at place ${mics.map(([p, v]) => `${p} (${v})`).join(", ")}`);
     }
-    const diffs = blockDiffs(u.m.blocks, ed.blocks);
+    // a knob on a pedal, footswitch or MIDI CC moves on the unit by itself, also between the change and this read: its
+    // value isn't a mismatch (a pedal rocked while a block was moved, 2026-12-12), and the next poll brings it in
+    const driven = (x, i) => !!x.ctlMap && i in x.ctlMap;
+    const diffs = blockDiffs(u.m.blocks, ed.blocks, driven);
     if (u.m.split !== ed.split) diffs.push(`split ${u.m.split} (editor ${ed.split})`);
     if (u.m.merge !== ed.merge) diffs.push(`merge ${u.m.merge} (editor ${ed.merge})`);
     for (const k of ["split", "merge"]) u.m.flow[k].forEach((v, i) => { if (!sameVal(v, ed.flow[k][i])) diffs.push(`${k} knob ${i + 1} ${v}`); });
@@ -555,7 +572,10 @@
       if (b && ub && b.model === ub.model && ub.snap) b.snap = ub.snap.slice();
     }
     L.adopt.clear(); L.touched.clear(); L.snaps.clear();
-    if (!diffs.length) { log("unit matches the editor"); return; }
+    if (!diffs.length) {
+      if (blockDiffs(u.m.blocks, ed.blocks).length) L.lastBlob = null;   // a driven knob moved: let the next poll take it
+      log("unit matches the editor"); return;
+    }
     log("after the change the unit differs: " + diffs.join(", "));
     L.ready = false; L.outOfSync = true;
     status(`The unit doesn't match the editor after that change (${diffs.slice(0, 3).join(", ")}). Re-read it, or Apply the editor to it.`);
@@ -573,7 +593,17 @@
   async function reread() {
     L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.snaps.clear(); L.verify = false; L.selSent = null;
     status("Reading the unit…");
-    const cur = await run(readCurrent);
+    let cur;
+    try { cur = await run(readCurrent); }
+    catch (e) {
+      // the unit can stop answering in a session that still looks open ("no reply from the unit", iPad, 2026-12-12):
+      // every later read failed too, so open a new session and read there, once
+      if (!L.on || !/no reply|no answer|stopped acknowledging/.test(e.message)) throw e;
+      log(`${e.message}: opening a new session`);
+      status("The unit stopped answering: connecting again…");
+      await reopen();
+      cur = await run(readCurrent);
+    }
     L.lastBlob = cur.blob;
     const r = loadFromBlob(cur.blob);
     if (r.moved) {
@@ -785,7 +815,7 @@
 
   // every edit in the builder ends in save(): check it for changes to send
   const builderSave = window.save;
-  L.internals = { model, onEdit, modelOf };            // for checking the diff in the console without a unit
+  L.internals = { model, onEdit, modelOf, verify, follow };            // for checking the diff in the console without a unit
   window.save = function () {
     const r = builderSave.apply(this, arguments);
     try { placeSwitch(); placeBar(); onEdit(); } catch (e) { console.error(e); }
