@@ -722,7 +722,7 @@ const powerIcon = () => { const s = icon("", 16); s.innerHTML = '<path d="M12 3v
 function renderHowto() {
   const step = (title, ...text) => el("li", {}, el("strong", {}, title), " ", ...text);
   return el("div", { class: "subbar" },
-    el("details", { class: "panel howto", open: ui.howOpen !== false, ontoggle: e => { ui.howOpen = e.target.open; } },
+    el("details", { class: "panel howto", open: ui.howOpen === true, ontoggle: e => { ui.howOpen = e.target.open; } },
       el("summary", {}, "How to build a preset"),
       el("ol", {},
         step("Pick your firmware", "in ", el("em", {}, "Your unit runs"), " at the top: the model list follows it. Models only " +

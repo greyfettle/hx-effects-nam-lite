@@ -3,9 +3,11 @@
 //
 // Live on: one USB session stays open. The editor opens the preset running on the unit; after that every knob move and
 // block on/off goes to the unit at once as the unit's own "live" requests (type 6: op 30 knob, op 41 on/off;
-// docs/hxedit-preset-format.md, "On the wire"). Changes that can't go live (adding, removing, moving or swapping blocks,
-// routing, footswitches, controllers, snapshots) wait for "Apply to unit": the preset is written to its slot, read back
-// and loaded, as Send does it.
+// docs/hxedit-preset-format.md, "On the wire"). Block structure goes live too, with HX Edit's requests
+// ("Live requests" there, captures 2026-12-10 and 2026-12-12): op 40 new model in place, op 39 add, op 28 clear, op 43 move, op 46/47 split/merge, op 30 with
+// 29: False for Trails, op 30 at places 11/21 for the split/merge knobs; after them the unit is read back and compared.
+// Changes that can't go live (swapping two blocks, footswitches, controllers, MIDI/snapshot bypass, snapshots) wait
+// for "Apply to unit": the preset is written to its slot, read back and loaded, as Send does it.
 // Changes made on the unit come back into the editor: on/off, block selection and preset changes are announced by the
 // unit; knob moves aren't, so the running preset is read once a second while nothing waits to be sent. "Save to slot" keeps the live edits on the unit (op 71, as HX Edit saves).
 // While live, the builder's other unit actions (Unit presets, Send, IR list) run inside the open session.
@@ -17,7 +19,7 @@
   const originalSession = FLASHER.irSession;
   const L = {
     on: false, ready: false, stop: false, api: null,
-    jobs: [], pending: new Map(),
+    jobs: [], pending: new Map(), ops: [], adopt: new Map(), touched: new Set(),   // adopt: place -> take the unit's footswitch too               // ops: structure changes, in order, sent before pending knobs
     base: null, slot: null, structural: false, outOfSync: false, busy: false, msg: "",
     // following the unit: it announces on/off, block selection and preset changes, but not knob moves, so the running
     // preset is read every pollMs while nothing is queued (reads only; the baseline moves with the editor, so nothing
@@ -70,10 +72,12 @@
       let m = null;
       try { m = FLASHER.mpDecode(ch.rx.slice(8, 8 + n)); } catch (e) { /* not msgpack */ }
       const line = `notification t${v.getUint16(2, true)} ${show(m)}`;
+      // the count is logged when a different notification comes, which can be minutes later: it says over how long,
+      // or a steady stream (kind 22, about ten a second) reads as a burst (2026-12-12)
       if (line === L.lastNote) L.noteRepeats = (L.noteRepeats || 0) + 1;
       else {
-        if (L.noteRepeats) log(`(the notification above came ${L.noteRepeats} more times)`);
-        L.noteRepeats = 0; L.lastNote = line; log(line);
+        if (L.noteRepeats) log(`(the notification above came ${L.noteRepeats} more times in ${((Date.now() - L.noteAt) / 1000).toFixed(1)} s)`);
+        L.noteRepeats = 0; L.lastNote = line; L.noteAt = Date.now(); log(line);
       }
       try { onNote(m); } catch (e) { log("notification handling failed: " + e.message); }
       ch.rx = ch.rx.slice(8 + n);
@@ -114,7 +118,7 @@
   function paused(fn, what) {
     const go = async () => {
       if (!L.on) return session(fn);
-      L.pausing = true; L.ready = false; L.pending.clear(); bar();
+      L.pausing = true; L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null; bar();
       log(`pausing the live session for ${what}`);
       L.stop = true;
       await L.session.catch(() => {});
@@ -144,7 +148,7 @@
           catch (e) { log("failed: " + e.message); job.reject(e); if (e.code === "gone") throw e; }
           continue;
         }
-        if (L.pending.size && L.ready) { await flush(api); continue; }
+        if ((L.pending.size || L.ops.length) && L.ready) { await flush(api); continue; }
         if (L.follow && L.ready && !L.structural && Date.now() >= L.pollAt) { L.pollAt = Date.now() + L.pollMs; await follow(api); continue; }
         await api.ch.pump(30);                             // keeps the connection acknowledged and heartbeating
         drainNotes(api.notes);
@@ -165,7 +169,20 @@
     if (!m || !L.follow) return;
     const kind = m[105], d = m[106] && m[106][106];
     if (kind === 49 || kind === 8 || kind === 4) L.pollAt = 0;          // read the unit at once
-    if (kind === 39 && d && typeof d[98] === "number" && L.ready && !L.structural) selectPlace(d[98]);
+    // a selection made on the unit; the unit also announces one after the editor's own changes (a move, an add), and
+    // following that could move the editor's selection off the empty place just picked (2026-12-10): skip those
+    const ours = Date.now() - Math.max(L.lastEdit, L.lastSent || 0) < 2000;
+    if (kind === 39 && d && typeof d[98] === "number") L.selSent = d[98];      // what the unit has selected now
+    if (kind === 39 && d && typeof d[98] === "number" && L.ready && !ours) selectPlace(d[98]);
+  }
+  // the editor's selected block -> the unit (op 78); also once after each read, because the unit can't be asked which
+  // block it has selected (L.selSent null): from then on both show the same block
+  function syncSel() {
+    const sl = state.sel, b = sl && !sl.flow && state.rows[sl.row] && state.rows[sl.row][sl.slot];
+    const pos = b ? (sl.row ? 12 : 1) + sl.slot : null;
+    if (!L.on || !L.ready || L.following || L.applying || pos == null || pos === L.selSent) return;
+    L.selSent = pos;
+    L.ops.push({ op: 78, args: PRESET.M([98, pos]), what: `select place ${pos}` }); log(`queue select place ${pos}`);
   }
   function selectPlace(pos) {
     const row = pos >= 12 ? 1 : 0, slot = pos - (row ? 12 : 1);
@@ -194,7 +211,7 @@
     const seq = L.editSeq;
     let cur;
     try { cur = await readCurrent(api, true); } catch (e) { log("following the unit: " + e.message); return; }
-    if (!L.ready || L.applying || L.pending.size || seq !== L.editSeq || Date.now() - L.lastEdit < 1500) return;  // try again next time
+    if (!L.ready || L.applying || L.pending.size || L.ops.length || seq !== L.editSeq || Date.now() - L.lastEdit < 1500) return;  // try again next time
     const same = L.lastBlob && cur.index === L.slot && cur.blob.length === L.lastBlob.length && cur.blob.every((x, i) => x === L.lastBlob[i]);
     if (same) return;
     L.lastBlob = cur.blob;
@@ -224,19 +241,41 @@
   }
 
   // ---------- what the editor holds, by unit position (path A 1..9, path B 12..20) ----------
+  // a block's controller assignments: knob index -> [source, min, max, cc] (op 37 sends these live), and what stays
+  // "not live" with MIDI bypass and snapshot bypass: snapshot-controlled knobs (their values live in the snapshots)
+  function ctlsOf(m, b) {
+    const ctls = {}, snap = {};
+    for (const [sid, c] of Object.entries(b.ctl || {})) {
+      const p = m.params.find(q => q.symbolicID === sid), ki = p && fwKnobIndex(b, p);
+      if (ki == null) continue;
+      if (c.src === "snapshots") snap[sid] = c.vals;
+      else ctls[ki] = [c.src, c.min, c.max, c.src === "midi" ? c.cc : null];
+    }
+    const f32 = (k, x) => typeof x === "number" ? Math.fround(x) : x;
+    return { ctls: JSON.stringify(ctls, f32), ctlMap: ctls,
+             extra: JSON.stringify([b.midiCC ?? null, b.snapBypass === false, Object.keys(snap).length ? snap : null], f32) };
+  }
+  const ctl = b => Object.fromEntries(Object.entries(b.ctl || {}).map(([k, c]) => [k, [c.src, c.min, c.max, c.cc]]));
+  // what onEdit sends live itself (the rest of the signature changing makes the preset "not live")
+  const LIVE_PARTS = ["the blocks", "the split", "the merge", "the split's settings", "the merge's settings",
+                      "footswitches", "MIDI bypass", "snapshot bypass", "controllers"];
   function model() {
-    const t = fwTable(), blocks = new Map();
+    const t = fwTable(), blocks = new Map(), pathB = state.rows[1] && state.rows[1].some(Boolean);
     state.rows.forEach((row, r) => row.forEach((b, s) => {
       if (!b) return;
       const pos = (r ? 12 : 1) + s, m = byId[b.model], name = fwName(m, b.stereo);
       if (!name || !t || !t[name]) { blocks.set(pos, { name: "?" + b.model }); return; }
       const fwm = t[name];
       blocks.set(pos, { name, vals: fwValues(m, b, fwm), types: fwm[2].map(p => p[1]), n: fwm[2].length,
-        on: !!b.enabled, short: isShortLooper(b) });
+        on: !!b.enabled, short: isShortLooper(b), pid: fwm[0], btype: fwm[1],
+        // what goes with the block when it moves, and must be plain on a block added live
+        fs: b.fs || null,                                // footswitch 1..6 (op 56/57 send it live)
+        ...ctlsOf(m, b) });
     }));
-    const ctl = b => Object.fromEntries(Object.entries(b.ctl || {}).map(([k, c]) => [k, [c.src, c.min, c.max, c.cc]]));
     const parts = {
-      "the blocks": [...blocks].map(([p, x]) => [p, x.name]), "the split": state.split, "the merge": state.merge,
+      "the blocks": [...blocks].map(([p, x]) => [p, x.name]),
+      // with path B empty the unit ignores moves of the split and merge (2026-12-10: split 1 stayed 1, merge 9 refused)
+      "the split": pathB ? state.split : null, "the merge": pathB ? state.merge : null,
       "the split's settings": state.splitBlock, "the merge's settings": state.mergeBlock,
       "the snapshot": state.snaps.cur, "snapshot names": state.snaps.names, "the firmware choice": state.build,
       "footswitches": state.rows.map(row => row.map(b => b && b.fs)),
@@ -246,51 +285,249 @@
     };
     const f32 = (k, x) => typeof x === "number" ? Math.fround(x) : x;
     const sigs = Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, JSON.stringify(v, f32)]));
-    return { blocks, sig: JSON.stringify(sigs), sigs };
+    return { blocks, sig: JSON.stringify(sigs), sigs, split: pathB ? state.split : null, merge: pathB ? state.merge : null,
+             flow: { split: flowValues("split"), merge: flowValues("merge") } };
   }
   // the model of a preset blob, without touching the editor: loadFromBlob works on the builder's global state, so it
   // gets a copy for the length of the call (the editor's own objects, which its knobs hold on to, stay as they are)
   function modelOf(blob) {
     const saved = state;
     state = JSON.parse(JSON.stringify(saved));
-    try { const r = loadFromBlob(blob); return { m: model(), r }; }
+    try { const r = loadFromBlob(blob); return { m: model(), r, rows: state.rows }; }
     finally { state = saved; }
   }
 
   // ---------- editor changes -> the unit ----------
+  const sameVals = (a, b) => a.length === b.length && a.every((v, i) => sameVal(v, b[i]));
+  const sameBlock = (x, y) => !!x && !!y && x.name === y.name && x.on === y.on && sameVals(x.vals, y.vals);
+  const TRAILS_TYPES = [8, 9, 13];                       // block types whose values end with a Trails switch
   function onEdit() {
     if (L.following || !L.on || !L.ready || L.applying) return;
     L.editSeq++; L.lastEdit = Date.now();
-    const cur = model();
+    const cur = model(), base = L.base;
+    const reasons = [];
     const notLive = why => { if (!L.structural) log("not live: " + why); L.structural = true; L.why = why; };
-    for (const k of Object.keys(cur.sigs)) if (cur.sigs[k] !== L.base.sigs[k]) notLive(`${k} changed`);
+    for (const k of Object.keys(cur.sigs)) if (!LIVE_PARTS.includes(k) && cur.sigs[k] !== base.sigs[k]) reasons.push(`${k} changed`);
+
+    // ---- the blocks' places: which block went where (moves), which are new, gone, or a new model ----
+    const changed = new Set();
+    for (const p of new Set([...cur.blocks.keys(), ...base.blocks.keys()]))
+      if (!sameBlock(cur.blocks.get(p), base.blocks.get(p)) || (cur.blocks.get(p) || {}).extra !== (base.blocks.get(p) || {}).extra
+          || (cur.blocks.get(p) || {}).ctls !== (base.blocks.get(p) || {}).ctls
+          || (cur.blocks.get(p) || {}).fs !== (base.blocks.get(p) || {}).fs) changed.add(p);
+    // knob or on/off changes alone stay where they are: only places whose model differs take part in moves
+    const modelDiff = p => (cur.blocks.get(p) || {}).name !== (base.blocks.get(p) || {}).name;
+    const moves = [], usedFrom = new Set();
+    for (const to of changed) {
+      if (!modelDiff(to) || !cur.blocks.has(to)) continue;
+      const x = cur.blocks.get(to);
+      for (const from of changed) {
+        if (from === to || usedFrom.has(from) || !modelDiff(from)) continue;
+        const y = base.blocks.get(from);
+        if (y && y.name === x.name && sameVals(y.vals, x.vals) && y.extra === x.extra && y.ctls === x.ctls) { moves.push({ from, to }); usedFrom.add(from); break; }
+      }
+    }
+    const movedTo = new Set(moves.map(m => m.to));
+    const plan = [];                                       // [op, args, what]
+    const occupied = new Set(base.blocks.keys());
+    // 1. clear the places whose block is gone (not moved elsewhere) and that get nothing or a block moved in
+    for (const p of changed) {
+      if (!base.blocks.has(p) || usedFrom.has(p) || !modelDiff(p)) continue;
+      if (cur.blocks.has(p) && !movedTo.has(p)) continue; // a new model in place: op 40 below
+      plan.push([28, PRESET.M([98, p]), `clear place ${p}`]); occupied.delete(p);
+    }
+    // 2. moves, each into a place that is empty by then (a chain is ordered; a cycle can't go live)
+    let left = moves.slice();
+    while (left.length) {
+      const i = left.findIndex(m => !occupied.has(m.to));
+      if (i < 0) { reasons.push("blocks swapped places"); break; }
+      const m = left.splice(i, 1)[0];
+      plan.push([43, PRESET.M([75, m.from], [76, m.to]), `move place ${m.from} to ${m.to}`]);
+      occupied.delete(m.from); occupied.add(m.to);
+    }
+    // 3. the split and the merge (after clearing, before adding: path B may shrink or grow)
+    if (cur.split !== null && cur.split !== base.split) plan.push([46, PRESET.M([98, cur.split]), `split to ${cur.split}`]);
+    if (cur.merge !== null && cur.merge !== base.merge) plan.push([47, PRESET.M([98, cur.merge]), `merge to ${cur.merge}`]);
+    // 4. new models in place, and blocks added in empty places; then all their values go as knobs
+    const fresh = [];
+    // controllers: op 37 assigns a knob {74: source, 71: MIDI CC or 4} and with 74: 0, 71: 0 clears it (HX Edit,
+    // 2026-12-10). It sets no range: the unit starts a new assignment at the knob's whole range, so a changed min/max
+    // needs Apply
+    const SRC = { exp1: 1, exp2: 2, fs1: 3, fs2: 4, fs3: 5, fs4: 6, fs5: 7, fs6: 8, midi: 9 };
+    const ctlOps = (p, a, b) => {
+      for (const ki of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        const x = b[ki], y = a[ki], at = [[98, p], [29, true], [26, 0], [28, +ki]];
+        if (!x) { plan.push([37, PRESET.M(...at, [74, 0], [71, 0], [129, false]), `place ${p} knob ${+ki + 1}: no controller`]); continue; }
+        if (y && x[0] === y[0] && x[3] === y[3]) { if (!sameVal(x[1], y[1]) || !sameVal(x[2], y[2])) reasons.push(`place ${p}: a controller's range changed`); continue; }
+        if (!(x[0] in SRC)) { reasons.push(`place ${p}: controller ${x[0]}`); continue; }
+        plan.push([37, PRESET.M(...at, [74, SRC[x[0]]], [71, x[0] === "midi" ? +x[3] : 4], [129, false]), `place ${p} knob ${+ki + 1}: controller ${x[0]}`]);
+      }
+    };
+    for (const p of changed) {
+      const x = cur.blocks.get(p);
+      if (!x || !modelDiff(p) || movedTo.has(p)) continue;
+      if (x.name.startsWith("?")) { reasons.push(`place ${p}: ${x.name.slice(1)} isn't in the firmware table`); continue; }
+      if (x.extra !== JSON.stringify([null, false, null])) { reasons.push(`place ${p}: a new block with MIDI/snapshot bypass or snapshot knobs`); continue; }
+      const id = PRESET.M([23, false], [25, x.pid], [26, -1]);
+      if (base.blocks.has(p) && !usedFrom.has(p)) plan.push([40, PRESET.M([98, p], [100, id]), `place ${p} becomes ${x.name}`]);
+      else plan.push([39, PRESET.M([98, p], [99, PRESET.M([19, 6], [20, PRESET.M([24, id], [9, x.btype], [10, x.on])])]), `add ${x.name} at place ${p}`]);
+      // the unit keeps the old block's footswitch on a new model, and gives an added block a free one (capture
+      // 2026-12-10): the editor takes the unit's, unless it names one itself
+      if (x.fs) plan.push([56, PRESET.M([98, p], [102, x.fs - 1]), `place ${p} on footswitch ${x.fs}`]);
+      ctlOps(p, {}, x.ctlMap);
+      L.adopt.set(p, !x.fs);
+      fresh.push(p);
+    }
+    // footswitches, MIDI bypass, snapshot bypass, controllers that changed on a block that stayed or moved
+    for (const p of changed) {
+      const x = cur.blocks.get(p);
+      if (!x || fresh.includes(p)) continue;
+      const was = movedTo.has(p) ? base.blocks.get(moves.find(m => m.to === p).from) : base.blocks.get(p);
+      if (!was) continue;
+      if (was.extra !== x.extra) { reasons.push(`place ${p}: its MIDI/snapshot bypass or snapshot knobs changed`); continue; }
+      if (was.ctls !== x.ctls) ctlOps(p, was.ctlMap, x.ctlMap);
+      // footswitches: op 56 puts the block on a switch (taking it off its old one), op 57 takes it off; 102 = switch - 1
+      if (was.fs !== x.fs) plan.push(x.fs ? [56, PRESET.M([98, p], [102, x.fs - 1]), `place ${p} on footswitch ${x.fs}`]
+                                               : [57, PRESET.M([98, p], [102, was.fs - 1]), `place ${p} off footswitch ${was.fs}`]);
+    }
+    if (reasons.length) {                                 // Apply is needed; knobs on unchanged blocks still go live
+      notLive(reasons[0]);
+      plan.length = 0; fresh.length = 0; moves.length = 0; movedTo.clear();
+    }
+
+    // ---- send: knobs already queued first (they name places as they were), then the structure, then values ----
+    if (plan.length) {
+      for (const it of L.pending.values()) L.ops.push(it);
+      L.pending.clear();
+      for (const [op, args, what] of plan) { L.ops.push({ op, args, what }); log("queue " + what); }
+      // the places this change touches: the read-back checks their settings, and leaves alone a place whose
+      // settings are already waiting for Apply ("not live"), as in a test on 2026-12-11
+      for (const [, , what] of plan) for (const m of what.matchAll(/place (\d+)(?: to (\d+))?/g)) L.touched.add(+m[1]), m[2] && L.touched.add(+m[2]);
+      L.verify = true;
+    }
+    const newBase = new Map();
     for (const [pos, x] of cur.blocks) {
-      const b0 = L.base.blocks.get(pos);
-      if (!b0) { notLive(`a block was added at place ${pos}`); continue; }
-      if (b0.name !== x.name) { notLive(`the block at place ${pos} is now ${x.name}`); continue; }
-      if (x.on !== b0.on) { L.pending.set(pos + ":on", { pos, on: x.on }); b0.on = x.on; log(`queue place ${pos} ${x.on ? "on" : "off"}`); }
+      const isFresh = fresh.includes(pos);
+      const b0 = isFresh ? null : movedTo.has(pos) ? base.blocks.get(moves.find(m => m.to === pos).from) : base.blocks.get(pos);
+      if (!isFresh && (!b0 || b0.name !== x.name)) continue;   // not sent live (the preset is "not live")
+      if (isFresh && !x.on && base.blocks.has(pos)) L.pending.set(pos + ":on", { pos, on: false });   // op 40 leaves it on
+      else if (b0 && x.on !== b0.on) { L.pending.set(pos + ":on", { pos, on: x.on }); log(`queue place ${pos} ${x.on ? "on" : "off"}`); }
       x.vals.forEach((v, i) => {
-        const same = typeof v === "number" && typeof b0.vals[i] === "number" ? Math.fround(v) === Math.fround(b0.vals[i]) : v === b0.vals[i];
-        if (same || (Number.isNaN(v) && Number.isNaN(b0.vals[i]))) return;
-        if (i >= x.n) { notLive(`place ${pos}: its Trails/Mic setting changed`); return; }
+        if (b0 && sameVal(v, b0.vals[i])) return;
+        // delays, reverbs (8, 9, 13): the last value is the block's Trails switch, whether or not the model lists it as
+        // its own last parameter; the unit takes it as a block setting (op 30 with 29: False, as HX Edit sends it)
+        if (TRAILS_TYPES.includes(x.btype) && i === x.vals.length - 1) { L.pending.set(pos + ":trails", { pos, trails: !!v }); return; }
+        // a cab's Mic, after the model's parameters: no live request known. A cab added live takes the unit's own
+        // default Mic (verify() copies it into the editor); a changed Mic needs Apply
+        if (i >= x.n) { if (!isFresh) notLive(`place ${pos}: its Mic setting changed`); return; }
         if (x.short) { notLive(`place ${pos}: a looper's knobs`); return; }
         L.pending.set(pos + ":" + i, { pos, i, v, type: x.types[i] });
-        b0.vals[i] = v;
       });
+      newBase.set(pos, JSON.parse(JSON.stringify(x)));
     }
-    for (const pos of L.base.blocks.keys()) if (!cur.blocks.has(pos)) notLive(`the block at place ${pos} was removed`);
+    for (const kind of ["split", "merge"]) cur.flow[kind].forEach((v, i) => {
+      if (!sameVal(v, base.flow[kind][i])) L.pending.set(kind + ":" + i, { pos: kind === "split" ? 11 : 21, i, v, type: typeof v === "boolean" ? 1 : 3 });
+    });
+    if (!L.structural || plan.length) { L.base = { ...cur, blocks: newBase }; }
+    else {                                                 // keep the old structure as the baseline: Apply is needed
+      for (const [pos, x] of newBase) if (base.blocks.has(pos) && base.blocks.get(pos).name === x.name) base.blocks.set(pos, x);
+      base.flow = cur.flow;
+    }
     bar();
   }
   const typed = it => it.type === 1 ? !!it.v : it.type === 2 ? Math.round(+it.v) : PRESET.F(+it.v);
+  // one queued item -> its request
+  function send(api, it) {
+    if (it.op) return request(api, it.op, it.args);
+    if ("on" in it) return request(api, 41, PRESET.M([98, it.pos], [59, !!it.on]));
+    if ("trails" in it) return request(api, 30, PRESET.M([98, it.pos], [29, false], [26, 0], [28, 0], [119, it.trails]));
+    return request(api, 30, PRESET.M([98, it.pos], [29, true], [26, 0], [28, it.i], [119, typed(it)]));
+  }
+  const describe = it => it.what || `place ${it.pos}` + ("on" in it ? ", on/off" : "trails" in it ? ", Trails" : `, knob ${it.i + 1}`);
   async function flush(api) {
-    const items = [...L.pending.values()];
+    L.lastSent = Date.now();
+    const items = [...L.ops.splice(0), ...L.pending.values()];
     L.pending.clear();
     for (const it of items) {
-      const r = "on" in it
-        ? await request(api, 41, PRESET.M([98, it.pos], [59, !!it.on]))
-        : await request(api, 30, PRESET.M([98, it.pos], [29, true], [26, 0], [28, it.i], [119, typed(it)]));
-      if (r.status !== 0) { log(`refused: ${show(r)}`); status(`The unit refused a change (place ${it.pos}${"on" in it ? ", on/off" : ", knob " + (it.i + 1)}: ${r.status}).`); }
+      const r = await send(api, it);
+      if (r.status === 0 || (it.op && r.status === 1)) continue;
+      log(`refused: ${describe(it)}: ${show(r)}`);
+      if (it.op === 78) continue;                          // a selection the unit didn't take: nothing to put right
+      if (it.op === 46 || it.op === 47) {                  // a split/merge move refused: the read-back reports where they are
+        status(`The unit refused "${describe(it)}" (${r.status}).`); continue;
+      }
+      if (it.op) {                                         // a structure change failed: what the unit has is unknown
+        L.ops.length = 0; L.pending.clear(); L.ready = false; L.outOfSync = true; L.verify = false;
+        status(`The unit refused "${describe(it)}" (${r.status}). Re-read it, or Apply the editor to it.`);
+        return;
+      }
+      status(`The unit refused a change (${describe(it)}: ${r.status}).`);
     }
+    L.lastSent = Date.now();
+    if (L.verify) { L.verify = false; await verify(api); }
+  }
+  // after structure changes: does the unit now hold what the editor shows? (the requests are HX Edit's, 2026-12-10,
+  // but the editor's way of sending them is new: a mismatch is reported, never silently "fixed")
+  async function verify(api) {
+    const cur = await readCurrent(api, true);
+    L.lastBlob = cur.blob;
+    const u = modelOf(cur.blob);
+    let ed = model();
+    // a cab added live gets the unit's default Mic, which can differ from the builder's (2026-12-12: 1x12 Lead 80,
+    // unit 1, builder 0); the Mic can't be sent live, so the editor takes the unit's
+    const mics = [];
+    for (const p of L.adopt.keys()) {
+      const x = ed.blocks.get(p), y = u.m.blocks.get(p);
+      if (x && y && x.btype === CAB_TYPE && y.name === x.name && x.vals.length > x.n && !sameVal(y.vals[x.n], x.vals[x.n]))
+        mics.push([p, y.vals[x.n]]);
+    }
+    if (mics.length) {
+      L.following = true;
+      try {
+        for (const [p, v] of mics) state.rows[p >= 12 ? 1 : 0][p - (p >= 12 ? 12 : 1)].values["@mic"] = v;
+        render();
+      } finally { L.following = false; }
+      ed = model();
+      for (const [p] of mics) if (L.base.blocks.has(p)) L.base.blocks.set(p, JSON.parse(JSON.stringify(ed.blocks.get(p))));
+      log(`took the unit's Mic at place ${mics.map(([p, v]) => `${p} (${v})`).join(", ")}`);
+    }
+    const diffs = blockDiffs(u.m.blocks, ed.blocks);
+    if (u.m.split !== ed.split) diffs.push(`split ${u.m.split} (editor ${ed.split})`);
+    if (u.m.merge !== ed.merge) diffs.push(`merge ${u.m.merge} (editor ${ed.merge})`);
+    for (const k of ["split", "merge"]) u.m.flow[k].forEach((v, i) => { if (!sameVal(v, ed.flow[k][i])) diffs.push(`${k} knob ${i + 1} ${v}`); });
+    // a new model in place keeps the old block's footswitch and bypass settings on the unit (as in HX Edit), where
+    // the builder starts the new block plain (2026-12-10): the editor takes the unit's
+    const adopted = [];
+    for (const [p, x] of ed.blocks) {
+      const y = u.m.blocks.get(p);
+      if (!y || (L.structural && !L.touched.has(p))) continue;
+      const takeFs = L.adopt.get(p) === true;
+      if (y.ctls !== x.ctls && !(L.adopt.has(p) && x.ctls === "{}")) { diffs.push(`place ${p} controllers ${y.ctls} (editor ${x.ctls})`); continue; }
+      if (y.extra === x.extra && y.ctls === x.ctls && (takeFs || y.fs === x.fs)) { if (takeFs && y.fs !== x.fs) adopted.push(p); continue; }
+      if (L.adopt.has(p) && y.name === x.name && (takeFs || y.fs === x.fs)) { adopted.push(p); continue; }
+      diffs.push(y.extra !== x.extra ? `place ${p} controller/bypass` : `place ${p} footswitch ${y.fs || "none"} (editor ${x.fs || "none"})`);
+    }
+    if (adopted.length && !diffs.length) {
+      L.following = true;
+      try {
+        for (const p of adopted) {
+          const r = p >= 12 ? 1 : 0, sl = p - (r ? 12 : 1), b = state.rows[r][sl], ub = u.rows[r][sl];
+          for (const k of ["fs", "midiCC", "snapBypass", "ctl", "snap"]) {
+            if (k === "fs" && L.adopt.get(p) !== true) continue;
+            if (k === "ctl" && b.ctl && Object.keys(b.ctl).length) continue;
+            if (ub[k] === undefined) delete b[k]; else b[k] = JSON.parse(JSON.stringify(ub[k]));
+          }
+        }
+        render();
+        L.base = model();
+      } finally { L.following = false; }
+      log(`kept the unit's footswitch/bypass settings at place ${adopted.join(", ")}`);
+    }
+    L.adopt.clear(); L.touched.clear();
+    if (!diffs.length) { log("unit matches the editor"); return; }
+    log("after the change the unit differs: " + diffs.join(", "));
+    L.ready = false; L.outOfSync = true;
+    status(`The unit doesn't match the editor after that change (${diffs.slice(0, 3).join(", ")}). Re-read it, or Apply the editor to it.`);
   }
 
   // ---------- reading the unit ----------
@@ -303,7 +540,7 @@
   }
   // the editor <- the unit's running preset
   async function reread() {
-    L.ready = false; L.pending.clear();
+    L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null;
     status("Reading the unit…");
     const cur = await run(readCurrent);
     L.lastBlob = cur.blob;
@@ -326,7 +563,7 @@
     L.lastBlob = cur.blob;
     const u = modelOf(cur.blob);
     const ed = model();
-    L.pending.clear();
+    L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null;
     if (u.r.moved || cur.index !== state.unitSlot || u.m.sig !== ed.sig) {
       log(`after the builder's action: unit ${slotName(cur.index)}, editor ${slotName(state.unitSlot)}; differs in ` +
           Object.keys(ed.sigs).filter(k => ed.sigs[k] !== u.m.sigs[k]).join(", "));
@@ -350,7 +587,7 @@
     if (!await ask(`Write the editor's preset into ${slotName(n)}, replacing what's saved there, and reload it? ` +
                    `The sound stops for a moment. It's built for the ${BUILDS[state.build]}: only do this if your unit runs exactly that.`,
                    APPLY_KEY, "Apply")) return;
-    L.applying = true; L.ready = false; L.pending.clear(); bar();
+    L.applying = true; L.ready = false; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null; bar();
     status(`Writing ${slotName(n)}…`);
     try {
       await paused(async api => {
@@ -434,7 +671,7 @@
     try { await reread(); } catch (e) { status(e.message); if (!L.ready) stop(); }
   }
   function off(ended) {
-    L.on = false; L.ready = false; L.stop = true; L.pending.clear();
+    L.on = false; L.ready = false; L.stop = true; L.pending.clear(); L.ops.length = 0; L.adopt.clear(); L.selSent = null;
     FLASHER.irSession = originalSession;
     if (!ended) status("");
     bar();
@@ -447,6 +684,9 @@
   #hxlive { position: fixed; right: 16px; top: 16px; z-index: 50; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     max-width: min(760px, calc(100vw - 32px)); padding: 10px 12px; border-radius: 14px; background: rgba(24,26,31,.94); color: #eceef2;
     font: 14px -apple-system, system-ui, sans-serif; box-shadow: 0 8px 28px rgba(0,0,0,.35); }
+  /* edits waiting for Apply: the whole bar says so, not only its button (Allen missed the button, 2026-12-11) */
+  #hxlive.pending { box-shadow: 0 0 0 2px #ffb020, 0 8px 28px rgba(0,0,0,.35); }
+  #hxlive.pending .st { color: #ffcc66; opacity: 1; }
   #hxlive button { font: inherit; border: 0; border-radius: 9px; padding: 7px 12px; background: #353a45; color: #eceef2; }
   #hxlive button:disabled { opacity: .4; }
   #hxlive .warn { background: #ffb020; color: #1a1205; }
@@ -489,8 +729,9 @@
   }
   addEventListener("scroll", placeBar, { passive: true });
   addEventListener("resize", placeBar);
-  function status(m) { L.msg = m; bar(); }
+  function status(m) { L.msg = m; if (m) log("status: " + m); bar(); }
   function bar() {
+    try { syncSel(); } catch (e) { console.error(e); }
     sw.textContent = L.on ? "● Live edit" : "○ Live edit";
     sw.classList.toggle("on", L.on);
     let m = L.msg;
@@ -503,6 +744,7 @@
     bAsk.hidden = !L.on || !skip;
     const idle = L.on && !L.applying;
     bRe.hidden = !L.on; bRe.disabled = !idle;
+    root.classList.toggle("pending", L.on && (L.structural || L.outOfSync));
     bApply.hidden = !(L.on && (L.structural || L.outOfSync)); bApply.disabled = !idle || L.slot == null;
     bSave.hidden = !L.on; bSave.disabled = !idle || !L.ready || L.structural || L.slot == null;
     bSave.textContent = `Save to ${slotName(L.slot)}`;
@@ -512,9 +754,18 @@
 
   // every edit in the builder ends in save(): check it for changes to send
   const builderSave = window.save;
+  L.internals = { model, onEdit, modelOf };            // for checking the diff in the console without a unit
   window.save = function () {
     const r = builderSave.apply(this, arguments);
     try { placeSwitch(); placeBar(); onEdit(); } catch (e) { console.error(e); }
+    return r;
+  };
+  // a block picked in the editor is selected on the unit too (op 78 {98: place}, as HX Edit does); picking a block
+  // only redraws, so this watches render()
+  const builderRender = window.render;
+  window.render = function () {
+    const r = builderRender.apply(this, arguments);
+    try { syncSel(); } catch (e) { console.error(e); }
     return r;
   };
 })();

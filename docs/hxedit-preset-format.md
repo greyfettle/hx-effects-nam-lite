@@ -137,6 +137,40 @@ set every one of them; no `.hlx` and no HX Edit in the way.
 
 Not captured yet: saving to a *different* slot (save-as), deleting a preset, snapshots, IR/amp blocks in a blob.
 
+### Live requests (capture 2026-12-10, HX Edit 3.82)
+
+All type 6, answered on the live connection; `98` is a place (path A 1..9, B 12..20, split 11, merge 21). The unit
+echoes each change as a notification (kind in brackets). Read by HX Edit on connect: op 24 {118: id} → {118, 119}
+(state values), op 99 → {63}, t2 op 0 (setlists), t2 op 1 (preset names), t2 op 112, t2 op 13 (IRs).
+
+| What | Request | Answer / notification |
+|---|---|---|
+| select a block | op 78 {98} | 0; kind 39 {98, 26: 0} |
+| change a block's model (any category) | op 40 {98, 100: {23: False, 25: preset id, 26: -1}} | {13: place, 24: the new block with the unit's default values}; kind 49 |
+| add a block in an empty place | op 39 {98, 99: {19: 6, 20: {24: {23: False, 25: id, 26: -1}, 9: block type, 10: on}}} | {13, 24: the block, defaults}; kind 49, kind 31 |
+| clear a block | op 28 {98} | 0; kind 33 {98, 70}, kind 49 |
+| move a block | op 43 {75: from, 76: to} | 0; kind 49 {75, 76}; the moved block is selected. A→B works the same (4 → 15) |
+| move the split / merge | op 46 {98: position} / op 47 {98: position} | 0; kind 26 {53: split at, 54: merge at} |
+| knob | op 30 {98, 29: True, 26: 0, 28: knob, 119: value} | as before; also the split (98: 11) and merge mixer (98: 21) |
+| Trails (a block setting, not a model parameter) | op 30 {98, 29: **False**, 26: 0, 28: 0, 119: bool} | |
+| IR in an IR block | op 30 knob 0 = the IR slot (int) | |
+| preset tempo | op 25 {118: 16, 119: BPM float} | kind 22 {68: 9, 106: {118: 16, 119}}; op 24 {118: 16} reads it |
+| footswitch assign / clear | op 56 {98, 102: switch} / op 57 {98, 102: switch} | kind 33 {98, 70}, kind 31; op 33 {102} reads a switch's assignments |
+| controller assign / clear | op 37 {98, 29: True, 26: 0, 28: knob, 74, 71: source, 129: False}; 74: 0, 71: 0 clears | {0: knob, 1: source, 2: min, 3: max, 5: place, 6: {…}} as in the blob's section 4; op 36 {98, 29, 26, 28} reads it |
+| undo | no request of its own: HX Edit sends the inverse change | |
+
+- 118:16 is the preset tempo (it was 120 BPM in the 2026-12-08 capture, not the preset index).
+- After adding a block HX Edit reads op 23 + op 22 again and op 33.
+- t2 op 109 {64: model id, 106: False} before a model change: unknown, answered 0.
+- Not yet known: which footswitch number 102 means (0-based?), what 74/71 code (EXP 1 was probably 74: 1, 71: 4),
+  setting a controller's min/max.
+
+- HX Edit 3.82 no longer allows `DYLD_INSERT_LIBRARIES`: `tools/usb/capture_hxedit.sh` needs an ad-hoc re-signed copy
+  (`ditto` the app into `usblog/`, `xattr -cr`, `codesign --force --deep --sign -`, then `HX_EDIT=<copy> capture_hxedit.sh`).
+- Tested live from the preset builder on the unit (2026-12-10): model change (any category), clear, add, move incl.
+  A → B, split/merge moves with a block on path B, split/merge knobs, Trails. The unit ignores split/merge moves while
+  path B is empty; a new model in place keeps the old block's footswitch/bypass settings.
+
 ### Building presets (2026-11-21, `tools/preset_send.py build`, tested on the unit)
 
 Worked out from all 91 presets on the unit (read with op 4; not committed: they're the user's):
